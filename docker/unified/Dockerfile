@@ -1,267 +1,218 @@
-# Unified multi-stage Dockerfile for AI inference tools
-# Supports CUDA and Vulkan backends via BACKEND build arg
+# Unified multi-stage Dockerfile for AI inference tools (ALL-IN-ONE backend build)
+#
+# A single container that builds and runs llama.cpp, whisper.cpp,
+# stable-diffusion.cpp, audio.cpp, ik_llama.cpp and llama-swap with EVERY
+# backend active in the same binaries: CUDA, SYCL, OpenVINO, Vulkan and CPU
+# (oneAPI). Only the nvidia/cuda image is used -- for BOTH stages.
+#
+# Stage 1 (builder): the CUDA *devel* image. General build tooling is installed
+#         here; the per-backend SDKs/drivers are installed by install-drivers.sh
+#         (dev) and the tools are cloned by install-tools.sh. The actual compile
+#         (cmake) happens here in the Dockerfile, and `cmake --install` is the
+#         last step of every tool so the result is a clean /opt/install tree.
+# Stage 2 (runtime): the CUDA *runtime* image. install-drivers.sh (run) copies
+#         the runtime libraries/drivers from stage 1 and the finished /opt/install
+#         tree is copied in its entirety.
 #
 # Usage:
-#   docker buildx build --build-arg BACKEND=cuda -t llama-swap:unified-cuda .
-#   docker buildx build --build-arg BACKEND=vulkan -t llama-swap:unified-vulkan .
-#   docker buildx build --build-arg BACKEND=cuda --build-arg CMAKE_CUDA_ARCHITECTURES="86;89" -t llama-swap:unified-cuda .
+#   docker buildx build -t llama-swap:unified-aio docker/unified
+#   docker buildx build --build-arg CMAKE_CUDA_ARCHITECTURES="86;89" -t llama-swap:unified-aio docker/unified
 #
-# Each project has its own install script that handles cloning, building,
-# and installing binaries. Build stages are independent for cache efficiency.
+# All-in-one = every backend enabled at once. This requires all backend SDKs to
+# be present in the builder, so install-drivers.sh is called once with "all".
+# At runtime the container therefore carries the CUDA, Intel (compute-runtime +
+# OpenVINO), Vulkan and CPU runtimes; the right one is used based on the device.
+#
+# Build args (see also build-image.sh):
+#   CMAKE_CUDA_ARCHITECTURES  SASS arch list, default "60;61;75;86;89" (Pascal..Ada).
+#                             70/80/90/100/120 still run via PTX JIT; add them
+#                             here for native SASS at the cost of build time.
+#   LLAMA_REF WHISPER_REF SD_REF AUDIO_REF IK_LLAMA_REF
+#             Pin a source tool to a commit hash / tag / branch (default master/main).
+#   LS_VERSION            Pin llama-swap to a version (default latest).
 
 ARG BACKEND=cuda
 
-# ── Builder bases ──────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════
+# STAGE 1 -- BUILD (CUDA devel). General build tools only.
+# ══════════════════════════════════════════════════════════════════════════
+FROM nvidia/cuda:12.9.1-devel-ubuntu24.04 AS builder
 
-FROM nvidia/cuda:12.9.1-devel-ubuntu24.04 AS builder-base-cuda
-
-# Compute capabilities compiled as SASS, shared by every CUDA build stage.
-# 60/61 are Pascal (P100, GTX 10xx, P40) -- the oldest architecture ggml still
-# supports -- through 89 (Ada). CMake emits PTX alongside SASS for each entry,
-# so architectures between and above the list (70 Volta, 80 Ampere, 90 Hopper,
-# 100 and 120 Blackwell) still run by JIT-compiling the nearest lower PTX; they
-# just pay a first-run JIT cost and miss arch-specific kernels. Add those
-# numbers here to compile them natively, at the cost of build time in every
-# stage.
 ARG CMAKE_CUDA_ARCHITECTURES="60;61;75;86;89"
-ENV DEBIAN_FRONTEND=noninteractive
-ENV CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES}
-ENV CCACHE_DIR=/ccache
-ENV CCACHE_MAXSIZE=2G
-ENV PATH="/usr/lib/ccache:${PATH}"
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential cmake git python3 python3-pip libssl-dev \
-    curl ca-certificates ccache make wget \
-    pkg-config libavcodec-dev libavformat-dev libavutil-dev libswresample-dev \
-    && rm -rf /var/lib/apt/lists/*
-
-WORKDIR /build
-
-# ──
-
-FROM ubuntu:24.04 AS builder-base-vulkan
-
-ENV DEBIAN_FRONTEND=noninteractive
-ENV CCACHE_DIR=/ccache
-ENV CCACHE_MAXSIZE=2G
-ENV PATH="/usr/lib/ccache:${PATH}"
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential cmake git python3 python3-pip libssl-dev \
-    curl ca-certificates ccache make wget software-properties-common \
-    libvulkan-dev glslang-tools spirv-tools vulkan-validationlayers glslc \
-    pkg-config libavcodec-dev libavformat-dev libavutil-dev libswresample-dev \
-    spirv-headers \
-    && rm -rf /var/lib/apt/lists/*
-
-WORKDIR /build
-
-# ── Select builder base by BACKEND ────────────────────────────────────
-
-FROM builder-base-${BACKEND} AS builder-base
-
-# ── Build whisper.cpp (fastest build, run first) ──────────────────────
-
-FROM builder-base AS whisper-build
-ARG BACKEND=cuda
+ARG LLAMA_REF=master
+ARG WHISPER_REF=master
+ARG SD_REF=master
+ARG AUDIO_REF=main
+ARG IK_LLAMA_REF=main
+ARG LS_VERSION=latest
 ARG WHISPER_FFMPEG=yes
-ARG WHISPER_COMMIT_HASH=master
-COPY install-whisper.sh /build/
-RUN --mount=type=cache,id=ccache-${BACKEND},target=/ccache \
-    --mount=type=cache,id=whisper-${BACKEND},target=/src/whisper.cpp/build \
-    BACKEND=${BACKEND} WHISPER_FFMPEG=${WHISPER_FFMPEG} \
-    bash /build/install-whisper.sh "${WHISPER_COMMIT_HASH}"
 
-# ── Build stable-diffusion.cpp ────────────────────────────────────────
+ENV DEBIAN_FRONTEND=noninteractive \
+    CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES} \
+    CMAKE_BUILD_TYPE=Release \
+    CCACHE_DIR=/ccache \
+    CCACHE_MAXSIZE=4G \
+    PATH="/usr/lib/ccache:${PATH}" \
+    CARGO_HOME=/opt/cargo \
+    RUSTUP_HOME=/opt/rustup \
+    PATH="/opt/cargo/bin:${PATH}"
 
-FROM builder-base AS sd-build
-ARG BACKEND=cuda
-ARG SD_COMMIT_HASH=master
-COPY install-sd.sh /build/
-RUN --mount=type=cache,id=ccache-${BACKEND},target=/ccache \
-    --mount=type=cache,id=sd-${BACKEND},target=/src/stable-diffusion.cpp/build \
-    BACKEND=${BACKEND} bash /build/install-sd.sh "${SD_COMMIT_HASH}"
+WORKDIR /build
 
-# ── Build audio.cpp ───────────────────────────────────────────────────
+# General build tools only. Per-backend SDKs/drivers (CUDA already present from
+# the base image; SYCL/OpenVINO/Vulkan/CPU) are installed by install-drivers.sh.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential cmake git ninja-build python3 python3-pip libssl-dev \
+    curl ca-certificates ccache make wget pkg-config file jq \
+    libavcodec-dev libavformat-dev libavutil-dev libswresample-dev \
+    libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
 
-FROM builder-base AS audio-build
-ARG BACKEND=cuda
-ARG AUDIO_COMMIT_HASH=main
-COPY install-audio.sh /build/
-RUN --mount=type=cache,id=ccache-${BACKEND},target=/ccache \
-    --mount=type=cache,id=audio-${BACKEND},target=/src/audio.cpp/build \
-    BACKEND=${BACKEND} bash /build/install-audio.sh "${AUDIO_COMMIT_HASH}"
+# Rust (needed by llama.cpp's llama-convert / ggml-convert Rust tools).
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+        sh -s -- -y --profile minimal --default-toolchain stable && \
+    chmod -R a+rx /opt/rustup /opt/cargo
 
-# ── Build llama.cpp (slowest build, run last) ─────────────────────────
+# Clean install root produced by `cmake --install` in the build stages below.
+ENV INSTALL_ROOT=/opt/install
 
-FROM builder-base AS llama-build
-ARG BACKEND=cuda
-ARG LLAMA_COMMIT_HASH=master
-COPY install-llama.sh /build/
-RUN --mount=type=cache,id=ccache-${BACKEND},target=/ccache \
-    --mount=type=cache,id=llama-${BACKEND},target=/src/llama.cpp/build \
-    BACKEND=${BACKEND} bash /build/install-llama.sh "${LLAMA_COMMIT_HASH}"
+# Per-backend development SDKs + drivers, installed once for every backend.
+COPY install-drivers.sh /build/
+RUN bash /build/install-drivers.sh dev all
 
-# ── Build ik_llama.cpp (CUDA only) ────────────────────────────────────
-#
-# Two named stages allow ARG BACKEND to select at build time:
-#   - ik-llama-cuda  : real build (from builder-base-cuda)
-#   - ik-llama-vulkan: no-op (empty /install/bin, skips CUDA pull entirely)
-# BuildKit only evaluates the selected branch, so vulkan builds never
-# pull nvidia/cuda:*-devel or compile ik_llama.cpp.
+# Fetch (identify + clone) the latest -- or pinned -- source for every tool.
+# The actual build lives in the Dockerfile so compile options stay editable.
+COPY install-tools.sh /build/
+RUN bash /build/install-tools.sh llama.cpp  "${LLAMA_REF}" && \
+    bash /build/install-tools.sh whisper.cpp "${WHISPER_REF}" && \
+    bash /build/install-tools.sh sd          "${SD_REF}" && \
+    bash /build/install-tools.sh audio.cpp   "${AUDIO_REF}" && \
+    bash /build/install-tools.sh ik_llama    "${IK_LLAMA_REF}" && \
+    bash /build/install-tools.sh llama-swap  "${LS_VERSION}"
 
-FROM builder-base-vulkan AS ik-llama-vulkan
-RUN mkdir -p /install/bin
+# ── whisper.cpp ──────────────────────────────────────────────────────────
+WORKDIR /src/whisper.cpp
+RUN rm -rf build && \
+    cmake -B build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+        -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=ON \
+        -DGGML_CUDA=ON -DGGML_SYCL=ON -DGGML_OPENVINO=ON -DGGML_VULKAN=ON \
+        "-DCMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES}" \
+        -DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler \
+        -DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,/usr/local/cuda/lib64/stubs\ -lcuda \
+        -DCMAKE_SHARED_LINKER_FLAGS=-Wl,-rpath-link,/usr/local/cuda/lib64/stubs\ -lcuda \
+        -DWHISPER_FFMPEG=${WHISPER_FFMPEG} \
+        -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=OFF \
+        . && \
+    cmake --build build --config Release -j"$(nproc)" && \
+    cmake --install build --prefix ${INSTALL_ROOT} --component runtime && \
+    cmake --install build --prefix ${INSTALL_ROOT} --component development
 
-FROM builder-base-cuda AS ik-llama-cuda
-ARG IK_LLAMA_COMMIT_HASH=main
-COPY install-ik-llama.sh /build/
-RUN --mount=type=cache,id=ccache-cuda,target=/ccache \
-    --mount=type=cache,id=ik-llama-cuda,target=/src/ik_llama.cpp/build \
-    bash /build/install-ik-llama.sh "${IK_LLAMA_COMMIT_HASH}"
+# ── stable-diffusion.cpp ─────────────────────────────────────────────────
+WORKDIR /src/sd
+RUN rm -rf build && \
+    cmake -B build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+        -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=ON \
+        -DGGML_CUDA=ON -DGGML_SYCL=ON -DGGML_OPENVINO=ON -DGGML_VULKAN=ON \
+        "-DCMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES}" \
+        -DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler \
+        -DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,/usr/local/cuda/lib64/stubs\ -lcuda \
+        -DCMAKE_SHARED_LINKER_FLAGS=-Wl,-rpath-link,/usr/local/cuda/lib64/stubs\ -lcuda \
+        -DSD_BUILD_EXAMPLES=ON \
+        . && \
+    cmake --build build --config Release -j"$(nproc)" && \
+    cmake --install build --prefix ${INSTALL_ROOT} --component runtime && \
+    cmake --install build --prefix ${INSTALL_ROOT} --component development
 
-ARG BACKEND=cuda
-FROM ik-llama-${BACKEND} AS ik-llama-build
+# ── llama.cpp ────────────────────────────────────────────────────────────
+WORKDIR /src/llama.cpp
+RUN rm -rf build && \
+    cmake -B build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+        -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=ON \
+        -DGGML_CUDA=ON -DGGML_SYCL=ON -DGGML_OPENVINO=ON -DGGML_VULKAN=ON \
+        "-DCMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES}" \
+        -DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler \
+        -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined \
+        -DLLAMA_BUILD_TESTS=OFF \
+        . && \
+    cmake --build build --config Release -j"$(nproc)" && \
+    cmake --install build --prefix ${INSTALL_ROOT} --component runtime && \
+    cmake --install build --prefix ${INSTALL_ROOT} --component development
 
-# ── Download llama-swap release binary ────────────────────────────────
+# ── ik_llama.cpp (CUDA) ──────────────────────────────────────────────────
+WORKDIR /src/ik_llama.cpp
+RUN rm -rf build && \
+    cmake -B build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+        -DGGML_NATIVE=OFF \
+        -DGGML_CUDA=ON \
+        "-DCMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES}" \
+        -DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler \
+        -DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,/usr/local/cuda/lib64/stubs\ -lcuda\ -Wl,--allow-shlib-undefined \
+        . && \
+    cmake --build build --config Release -j"$(nproc)" --target llama-server && \
+    # install as ik-llama-server to avoid colliding with llama.cpp's llama-server
+    mkdir -p ${INSTALL_ROOT}/bin && \
+    install -m 0755 build/bin/llama-server ${INSTALL_ROOT}/bin/ik-llama-server
 
-FROM builder-base AS llama-swap-download
-ARG LS_VERSION=latest
+# ── llama-swap (release binary) + vllm-wrapper (built from source) ───────
 COPY install-llama-swap.sh /build/
-RUN bash /build/install-llama-swap.sh "${LS_VERSION}"
-
-# ── Build vllm-wrapper from llama-swap source ─────────────────────────
-#
-# vllm-wrapper is not shipped in the llama-swap release archives, so it is
-# compiled from the same revision as the llama-swap binary above.
-
-FROM golang:1.26-bookworm AS vllm-wrapper-build
-ARG LS_VERSION=latest
 COPY install-vllm-wrapper.sh /build/
-RUN --mount=type=cache,id=go-build,target=/root/.cache/go-build \
-    --mount=type=cache,id=go-mod,target=/go/pkg/mod \
+RUN bash /build/install-llama-swap.sh "${LS_VERSION}" && \
     bash /build/install-vllm-wrapper.sh "${LS_VERSION}"
 
-# ── Runtime bases ─────────────────────────────────────────────────────
+# Collect the two downloaded/built binaries into the install tree so the whole
+# tree can be copied into the runtime stage in one step.
+RUN install -m 0755 /install/bin/llama-swap      ${INSTALL_ROOT}/bin/llama-swap && \
+    install -m 0755 /install/bin/vllm-wrapper    ${INSTALL_ROOT}/bin/vllm-wrapper && \
+    rm -rf /install/bin/llama-swap /install/bin/vllm-wrapper
 
-FROM nvidia/cuda:12.9.1-runtime-ubuntu24.04 AS runtime-cuda
+# Consolidate any runtime shared libraries the tools reference.
+RUN find ${INSTALL_ROOT} -name '*.so*' -type f -exec cp -n {} ${INSTALL_ROOT}/lib/ \; 2>/dev/null || true
 
-ENV DEBIAN_FRONTEND=noninteractive
-ENV LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH}"
-ENV PATH="/usr/local/bin:${PATH}"
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libgomp1 python3 curl ca-certificates \
-    libavcodec60 libavformat60 libavutil58 libswresample4 \
-    ffmpeg \
-    && rm -rf /var/lib/apt/lists/*
-
-# CUDA stub drivers for container compatibility
-COPY --from=builder-base-cuda /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so
-COPY --from=builder-base-cuda /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1
-
-# ──
-
-FROM ubuntu:24.04 AS runtime-vulkan
-
-ENV DEBIAN_FRONTEND=noninteractive
-ENV PATH="/usr/local/bin:${PATH}"
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libgomp1 libvulkan1 mesa-vulkan-drivers \
-    rocm-smi \
-    python3 curl ca-certificates \
-    libavcodec60 libavformat60 libavutil58 libswresample4 \
-    ffmpeg \
-    && rm -rf /var/lib/apt/lists/*
-
-# ── Select runtime base by BACKEND ────────────────────────────────────
-
-FROM runtime-${BACKEND} AS runtime
+# ══════════════════════════════════════════════════════════════════════════
+# STAGE 2 -- RUN (CUDA runtime). Drivers + the finished install tree.
+# ══════════════════════════════════════════════════════════════════════════
+FROM nvidia/cuda:12.9.1-runtime-ubuntu24.04 AS runtime
 
 ARG BACKEND=cuda
-ARG LLAMA_COMMIT_HASH=unknown
-ARG WHISPER_COMMIT_HASH=unknown
-ARG SD_COMMIT_HASH=unknown
-ARG IK_LLAMA_COMMIT_HASH=unknown
-ARG AUDIO_COMMIT_HASH=unknown
-ARG RUN_UID=0
+ENV DEBIAN_FRONTEND=noninteractive
+ARG RUN_UID=1000
 
+WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3-numpy python3-sentencepiece python3-pip \
-    && rm -rf /var/lib/apt/lists/*
+    ca-certificates curl && rm -rf /var/lib/apt/lists/*
 
-# Create non-root user when RUN_UID != 0
-RUN if [ "$RUN_UID" != "0" ]; then \
-      groupadd --system --gid $RUN_UID llama-swap && \
-      useradd --system --uid $RUN_UID --gid $RUN_UID \
-        --home /app --shell /sbin/nologin llama-swap; \
-    fi && \
-    mkdir -p /etc/llama-swap/config && \
-    chown -R ${RUN_UID}:${RUN_UID} /etc/llama-swap
+# Runtime drivers / libraries for every backend, copied from the builder stage
+# (no network needed here; install-drivers.sh "run" reads them from the build).
+COPY --from=builder /build /build
+RUN bash /build/install-drivers.sh run all
 
-WORKDIR /app
+# The complete, clean install tree produced by `cmake --install` in stage 1.
+COPY --from=builder /opt/install /opt/install
+RUN export PATH="/opt/install/bin:${PATH}" && \
+    ( find /opt/install -name '*.so*' -type f -exec ln -sf {} /usr/local/lib/ \; ; true ) && \
+    ldconfig
 
-# Copy whisper.cpp binaries and libraries
-COPY --from=whisper-build /install/bin/whisper-server /usr/local/bin/
-COPY --from=whisper-build /install/bin/whisper-cli /usr/local/bin/
-COPY --from=whisper-build /install/lib/ /usr/local/lib/
-
-# Copy stable-diffusion.cpp binaries and libraries
-COPY --from=sd-build /install/bin/sd-server /usr/local/bin/
-COPY --from=sd-build /install/bin/sd-cli /usr/local/bin/
-COPY --from=sd-build /install/lib/ /usr/local/lib/
-
-# Copy audio.cpp binaries (statically linked, model specs compiled in via
-# AUDIOCPP_DEPLOYMENT_BUILD). The on-disk spec catalog is installed too so
-# --model-spec-override has a path to point at.
-COPY --from=audio-build /install/bin/audiocpp_server /usr/local/bin/
-COPY --from=audio-build /install/bin/audiocpp_cli /usr/local/bin/
-COPY --from=audio-build /install/share/audiocpp/ /usr/local/share/audiocpp/
-
-# Copy llama.cpp binaries (statically linked)
-COPY --from=llama-build /install/bin/llama-server /usr/local/bin/
-COPY --from=llama-build /install/bin/llama-cli /usr/local/bin/
-COPY --from=llama-build /install/bin/llama-tts /usr/local/bin/
-COPY --from=llama-build /install/bin/llama-bench /usr/local/bin/
-
-# Copy ik-llama-server (CUDA only; empty copy for vulkan)
-COPY --from=ik-llama-build /install/bin/ /usr/local/bin/
-
-# Install uv
-RUN pip install uv --break-system-packages
-
-# Copy llama-swap binary
-COPY --from=llama-swap-download /install/bin/llama-swap /usr/local/bin/
-COPY --from=llama-swap-download /install/llama-swap-version /tmp/
-
-# Copy vllm-wrapper binary
-COPY --from=vllm-wrapper-build /install/bin/vllm-wrapper /usr/local/bin/
-
-RUN ldconfig
-
+# llama-swap service files (kept from the original image layout).
 COPY config.example.yaml /etc/llama-swap/config/config.yaml
-
-# audiocpp_server takes its own JSON config. Ship a starter with this image's
-# backend baked in -- the binary defaults to "cuda", so a vulkan image that
-# copies an unedited example would try to load every model on a backend it was
-# not built with.
 COPY audiocpp-server.example.json /etc/llama-swap/audiocpp-server.example.json
 RUN sed -i "s/__BACKEND__/${BACKEND}/" /etc/llama-swap/audiocpp-server.example.json && \
-    chown -R ${RUN_UID}:${RUN_UID} /etc/llama-swap
-
-# Version tracking
-RUN echo "llama.cpp: ${LLAMA_COMMIT_HASH}" > /versions.txt && \
-    echo "whisper.cpp: ${WHISPER_COMMIT_HASH}" >> /versions.txt && \
-    echo "stable-diffusion.cpp: ${SD_COMMIT_HASH}" >> /versions.txt && \
-    echo "ik_llama.cpp: ${IK_LLAMA_COMMIT_HASH}" >> /versions.txt && \
-    echo "audio.cpp: ${AUDIO_COMMIT_HASH}" >> /versions.txt && \
-    echo "llama-swap: $(cat /tmp/llama-swap-version)" >> /versions.txt && \
-    echo "backend: ${BACKEND}" >> /versions.txt && \
+    mkdir -p /models && chown -R ${RUN_UID}:${RUN_UID} /etc/llama-swap /models && \
+    echo "backends: cuda sycl openvino vulkan cpu (all-in-one)" > /versions.txt && \
     echo "build_timestamp: $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> /versions.txt
 
-RUN mkdir -p /models && chown ${RUN_UID}:${RUN_UID} /models
+ENV PATH="/opt/install/bin:${PATH}" \
+    LD_LIBRARY_PATH="/opt/install/lib:/opt/intel/oneapi/mkl/latest/lib64:/opt/intel/oneapi/mkl-devel/latest/lib64:/opt/intel/oneapi/compiler/latest/lib/ocloc:/opt/intel/oneapi/dpcpp/2025.1.3/lib/ocloc" \
+    ONEAPI_ROOT=/opt/intel/oneapi \
+    LD_LIBRARY_PATH="${LD_LIBRARY_PATH}:${ONEAPI_ROOT}/mkl/latest/lib64"
+
 WORKDIR /models
 USER ${RUN_UID}
 ENTRYPOINT ["llama-swap"]
